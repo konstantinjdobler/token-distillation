@@ -75,6 +75,7 @@ def generate_samples_with_patterns(
         input = torch.tensor(list(pattern), device=model.device).unsqueeze(0)
         if tokenizer.bos_token_id is not None:
             input = torch.tensor([tokenizer.bos_token_id] + list(pattern), device=model.device).unsqueeze(0)
+        prompt_len = input.size(1)
 
         token_to_samples[token] = model.generate(
             input,
@@ -92,15 +93,16 @@ def generate_samples_with_patterns(
         # print up to 10 sample sequences for this token
         max_to_print = min(10, token_to_samples[token].size(0))
 
-        # remove/truncate at the first EOS token in each generated sequence
+        # remove/truncate at the first EOS token in each generated sequence.
+        # Only search the *generated* continuation: the prompt starts with BOS, and for many tokenizers
+        # (e.g. GPT-2 style) BOS == EOS, so searching the whole sequence would truncate every sample to length 0.
         if tokenizer.eos_token_id is not None:
             filtered_seqs = []
             for seq in token_to_samples[token]:
                 seq_tensor = seq
-                if tokenizer.eos_token_id is not None:
-                    eos_idx = (seq_tensor == tokenizer.eos_token_id).nonzero(as_tuple=True)[0]
-                    if eos_idx.numel() > 0:
-                        seq_tensor = seq_tensor[: eos_idx[0]]
+                eos_idx = (seq_tensor[prompt_len:] == tokenizer.eos_token_id).nonzero(as_tuple=True)[0]
+                if eos_idx.numel() > 0:
+                    seq_tensor = seq_tensor[: prompt_len + eos_idx[0]]
                 filtered_seqs.append(seq_tensor)
             token_to_samples[token] = filtered_seqs
         print(f"\nToken '{token}' (pattern: {tokenizer.decode(pattern, skip_special_tokens=True)}) - sample sequences:")
