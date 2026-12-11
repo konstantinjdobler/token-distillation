@@ -78,6 +78,34 @@ def detect_whitespace_token(source_tokenizer) -> str:
     return SPIECE_WHITESPACE if source_tokenizer.get_vocab().get(SPIECE_WHITESPACE) is not None else GPT_BPE_WHITESPACE
 
 
+def tokenizer_vocab_to_text_tokens(tokenizer) -> list[tuple[str, str]]:
+    """Convert the vocabulary of a (target) tokenizer into the surface text of each token.
+
+    Vocabulary entries are stored in the tokenizer's internal form, e.g. `ĠKrankenwagen` / `ĠMÃ¤dchen` for byte-level
+    BPE or `▁Krankenwagen` for SentencePiece. New tokens must be added to the source tokenizer, and tokenized with it,
+    as the text they stand for (` Krankenwagen`, ` Mädchen`); otherwise the internal form is treated as literal text.
+
+    Special tokens, SentencePiece byte-fallback tokens (`<0x..>`) and byte-level pieces that are not valid UTF-8 on
+    their own are skipped. Returns `(vocab_form, text)` pairs in vocabulary id order.
+    """
+    special_tokens = set(getattr(tokenizer, "all_special_tokens", None) or [])
+    convert_tokens_to_string = getattr(tokenizer, "convert_tokens_to_string", None)
+    text_tokens: list[tuple[str, str]] = []
+    for token, _ in sorted(tokenizer.get_vocab().items(), key=lambda item: item[1]):
+        if token in special_tokens:
+            continue
+        if token.startswith("<0x") and token.endswith(">"):
+            continue
+        text = convert_tokens_to_string([token]) if convert_tokens_to_string is not None else token
+        if token.startswith(SPIECE_WHITESPACE) and not text.startswith(" "):
+            # SentencePiece decoders strip the leading whitespace of the first token
+            text = " " + text
+        if not text or "\ufffd" in text:
+            continue
+        text_tokens.append((token, text))
+    return text_tokens
+
+
 def extend_pretrained_with_tokens_and_embeddings(
     out_path: str,
     model: PreTrainedModel,
@@ -499,19 +527,24 @@ class TokenDistillation:
         target_tokenizer = copy.deepcopy(self.source_tokenizer)
         src_vocab = self.source_tokenizer.get_vocab()
 
+        # (vocabulary form, text form) pairs; for a plain list both are the user-provided string
         if isinstance(new_tokens, list):
-            candidate_tokens = [t for t in new_tokens if t]
+            candidate_tokens = [(t, t) for t in new_tokens if t]
         else:
-            candidate_tokens = list(new_tokens.get_vocab().keys())
+            candidate_tokens = tokenizer_vocab_to_text_tokens(new_tokens)
 
         filtered: list[str] = []
         seen: set[str] = set()
-        for token in candidate_tokens:
+        for vocab_form, token in candidate_tokens:
             if token in seen:
                 continue
             seen.add(token)
-            token_norm = token.replace(GPT_BPE_WHITESPACE, self._src_ws).replace(SPIECE_WHITESPACE, self._src_ws)
-            if src_vocab.get(token_norm.replace(" ", self._src_ws)) is not None:
+            already_in_source = False
+            for form in (vocab_form, token):
+                form_norm = form.replace(GPT_BPE_WHITESPACE, self._src_ws).replace(SPIECE_WHITESPACE, self._src_ws)
+                if src_vocab.get(form_norm.replace(" ", self._src_ws)) is not None:
+                    already_in_source = True
+            if already_in_source:
                 continue
             if token in target_tokenizer.all_special_tokens:
                 continue
