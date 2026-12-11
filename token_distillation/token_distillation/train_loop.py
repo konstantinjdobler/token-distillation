@@ -94,12 +94,17 @@ def transform_input_token_format(
     return merged_texts
 
 
-def _next_token_ce_loss(logits: torch.Tensor, targets: torch.Tensor, pad_token_id: int) -> torch.Tensor:
-    """Compute next-token CE for autoregressive logits/targets with padding ignored."""
+def _next_token_ce_loss(logits: torch.Tensor, targets: torch.Tensor, target_valid_mask: torch.Tensor) -> torch.Tensor:
+    """Compute next-token CE for autoregressive logits/targets with padding ignored.
+
+    Padding is identified by `target_valid_mask` rather than by comparing token ids against the pad id, because the
+    pad id can legitimately occur inside a sequence (e.g. pad == eos == bos for GPT-2 style tokenizers).
+    """
+    targets = targets.masked_fill(target_valid_mask == 0, -100)
     return torch.nn.functional.cross_entropy(
         logits.reshape(-1, logits.size(-1)),
         targets.reshape(-1),
-        ignore_index=pad_token_id,
+        ignore_index=-100,
     )
 
 
@@ -111,7 +116,10 @@ def collate_fn(batch, pad_id=None):
         pad_id: pad token id (int). If None, caller must replace pad tokens later.
 
     Returns:
-        dict of tensors: merged_seq, original_seq, unmerged_to_merged_mask
+        dict of tensors: merged_seq, original_seq, unmerged_to_merged_mask, merged_valid_mask.
+        `merged_valid_mask` is 1 for real (non-padding) positions of `merged_seq`. It is derived from the alignment mask
+        (one merged position per `1` in `unmerged_to_merged_mask`) so that real tokens which happen to share the pad id
+        are not mistaken for padding.
     """
     if pad_id is None:
         raise ValueError("pad_id must be provided to collate_fn")
@@ -120,23 +128,29 @@ def collate_fn(batch, pad_id=None):
     merged_seqs = []
     original_seqs = []
     masks = []
+    merged_valid_masks = []
     for sample in batch:
         m = list(sample["merged_seq"])  # already padded to original length in transform_input_token_format
         o = list(sample["original_seq"])
         mask = list(sample["unmerged_to_merged_mask"])
+        num_merged = sum(mask)
+        merged_valid = [1] * num_merged + [0] * (len(m) - num_merged)
         pad_len = max_len - len(m)
         if pad_len > 0:
             m = m + [pad_id] * pad_len
             o = o + [pad_id] * pad_len
             mask = mask + [0] * pad_len
+            merged_valid = merged_valid + [0] * pad_len
         merged_seqs.append(m)
         original_seqs.append(o)
         masks.append(mask)
+        merged_valid_masks.append(merged_valid)
 
     return {
         "merged_seq": torch.tensor(merged_seqs, dtype=torch.long),
         "original_seq": torch.tensor(original_seqs, dtype=torch.long),
         "unmerged_to_merged_mask": torch.tensor(masks, dtype=torch.long),
+        "merged_valid_mask": torch.tensor(merged_valid_masks, dtype=torch.long),
     }
 
 
@@ -272,6 +286,7 @@ def train_embeddings(
             merged_seq = batch["merged_seq"].to(device, non_blocking=True)
             unmerged_to_merged_mask = batch["unmerged_to_merged_mask"].to(device, non_blocking=True)
             unmerged_seq = batch["original_seq"].to(device, non_blocking=True)
+            merged_valid_mask = batch["merged_valid_mask"].to(device, non_blocking=True)
 
             with torch.autocast("cuda", dtype=torch.bfloat16, enabled=mixed_precision):
                 # student fwd
@@ -292,8 +307,8 @@ def train_embeddings(
                 # take only the tokens that were not merged + the last token of the merged phrase
                 og_hiddens = og_hiddens[unmerged_to_merged_mask == 1]
 
-                # remove padding
-                token_distillation_hiddens = token_distillation_hiddens[merged_seq != tokenizer.pad_token_id]
+                # remove padding (by position, not by token id: the pad id may also be a real token, e.g. BOS/EOS)
+                token_distillation_hiddens = token_distillation_hiddens[merged_valid_mask == 1]
 
                 token_distillation_hiddens = token_distillation_hiddens.view(-1, token_distillation_hiddens.size(-1))
                 og_hiddens = og_hiddens.view(-1, og_hiddens.size(-1))
@@ -303,7 +318,7 @@ def train_embeddings(
                 og_logits = unmerged_out["logits"].float()
 
                 # take only the tokens that were not merged + the last token of the merged phrase; remove padding
-                token_distillation_logits = token_distillation_logits[merged_seq != tokenizer.pad_token_id]
+                token_distillation_logits = token_distillation_logits[merged_valid_mask == 1]
                 og_logits = og_logits[unmerged_to_merged_mask == 1]
 
                 if len(token_distillation_logits.shape) != 2:
@@ -328,7 +343,7 @@ def train_embeddings(
                 token_distillation_logits = merged_out["logits"].float()
                 targets = merged_seq[:, 1:]
                 logits = token_distillation_logits[:, :-1]
-                ce_loss = _next_token_ce_loss(logits, targets, tokenizer.pad_token_id)
+                ce_loss = _next_token_ce_loss(logits, targets, merged_valid_mask[:, 1:])
                 if "CE" in loss_methods:
                     loss = loss + ce_loss
                 if "CE-auto-weighted" in loss_methods:
@@ -340,7 +355,7 @@ def train_embeddings(
                 token_distillation_logits = merged_out["logits"].float()
                 targets = merged_seq[:, 1:]
                 logits = token_distillation_logits[:, :-1]
-                ce_loss = _next_token_ce_loss(logits, targets, tokenizer.pad_token_id)
+                ce_loss = _next_token_ce_loss(logits, targets, merged_valid_mask[:, 1:])
                 torch.autograd.backward(
                     [ce_loss],
                     inputs=[model.get_output_embeddings().weight],
